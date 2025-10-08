@@ -1,0 +1,196 @@
+/* global Office, Excel */
+
+// === CONFIG ===
+const API_URL = "https://localhost:7054/allegro/ng-actuals";
+
+// Associate via Office.actions (newer runtime) AND expose a global fallback
+Office.onReady(() => {
+  try {
+    if (!window.__exportAssocDone && Office.actions && typeof Office.actions.associate === "function") {
+      Office.actions.associate("exportToJsonCommand", exportToJsonCommand);
+      window.__exportAssocDone = true;
+    }
+  } catch (e) {
+    console.warn("Office.onReady/associate warning:", e);
+  }
+});
+
+// Fallback for ExecuteFunction (manifest FunctionName)
+if (typeof window !== "undefined") {
+  window.exportToJsonCommand = exportToJsonCommand;
+}
+
+/**
+ * Ribbon command entry point.
+ * @param {Office.AddinCommands.Event} event
+ */
+async function exportToJsonCommand(event) {
+  try {
+    const payload = await readActiveSheetAsJson();
+
+    console.log("Export preview:", {
+      sheetName: payload.sheetName,
+      rowCount: payload.rowCount,
+      firstActivity: payload.data?.[0],
+    });
+
+    const { status, text } = await postJson(API_URL, payload);
+    console.log("API status:", status);
+    console.log("API response body:", text);
+
+    console.log(`Exported ${payload.rowCount} activities from "${payload.sheetName}"`);
+  } catch (err) {
+    console.error("Export failed:", err);
+  } finally {
+    try { event && typeof event.completed === "function" && event.completed(); } catch (_) {}
+  }
+}
+
+/* ---------------------------- Helpers ---------------------------- */
+
+function isExcelSerialNumber(n) {
+  return typeof n === "number" && isFinite(n) && n > 0;
+}
+
+function excelSerialToDate(n) {
+  // Excel 1900 date system (Windows) → create a UTC midnight Date
+  const epoch = new Date(Date.UTC(1899, 11, 30)); // handles Excel's 1900 leap bug convention
+  const ms = Math.round(n * 24 * 60 * 60 * 1000);
+  return new Date(epoch.getTime() + ms);
+}
+
+function toDate(val) {
+  if (val instanceof Date) return val;
+  if (isExcelSerialNumber(val)) return excelSerialToDate(val);
+  const s = String(val ?? "").trim();
+  if (!s) return null;
+  const d = new Date(s); // handles "9/1/2025", "1-Sep", etc.
+  return isNaN(d) ? null : d;
+}
+
+function canon(str) {
+  return String(str || "").trim().toUpperCase();
+}
+
+/* --------------------- Core: Build JSON payload --------------------- */
+
+/**
+ * Read the Named Range "SubsetWithHeading" (first row contains headers),
+ * keep Date objects for date columns, and pair REC/DEL rows per activity.
+ */
+async function readActiveSheetAsJson() {
+  return Excel.run(async (context) => {
+    const sheet = context.workbook.worksheets.getActiveWorksheet();
+    sheet.load("name");
+
+    // Load named range that includes headers
+    const namedRange = context.workbook.names.getItem("SubsetWithHeading");
+    const range = namedRange.getRange();
+    range.load("values, rowCount, columnCount, address");
+
+    await context.sync();
+
+    if (!range.rowCount || range.rowCount < 2) {
+      return { sheetName: sheet.name, rowCount: 0, data: [] };
+    }
+
+    const firstRow = range.values[0];
+
+    // Determine indices:
+    // - activityIdx: column "Activity #"/variants
+    // - rdIdx: column "Receipt/Delivery"/variants
+    // - dateCols: array of { idx, dateObj }
+    let activityIdx = -1;
+    let rdIdx = -1;
+    const dateCols = [];
+
+    for (let i = 0; i < firstRow.length; i++) {
+      const raw = firstRow[i];
+      const asDate = toDate(raw);
+
+      if (asDate) {
+        // Treat header as a date column; keep Date object
+        dateCols.push({ idx: i, dateObj: asDate });
+        continue;
+      }
+
+      const label = canon(raw);
+      if (activityIdx === -1 && /^(ACTIVITY\s*#|ACTIVITY#|ACTIVITY)$/.test(label)) {
+        activityIdx = i;
+        continue;
+      }
+      if (rdIdx === -1 && /^(RECEIPT\/DELIVERY|REC\/DEL|RECEIPT\s*\/\s*DELIVERY)$/.test(label)) {
+        rdIdx = i;
+        continue;
+      }
+    }
+
+    if (activityIdx === -1 || rdIdx === -1 || dateCols.length === 0) {
+      console.warn("Could not locate required columns. First row headers were:", firstRow);
+      return { sheetName: sheet.name, rowCount: 0, data: [] };
+    }
+
+    // Data rows (as arrays for quick index access)
+    const dataRows = range.values.slice(1);
+
+    // Group by activity → { REC: rowArray, DEL: rowArray }
+    const groups = new Map();
+    for (const row of dataRows) {
+      const activityVal = row[activityIdx];
+      const rdVal = canon(row[rdIdx]);
+      if (activityVal === null || activityVal === undefined) continue;
+      if (rdVal !== "REC" && rdVal !== "DEL") continue;
+
+      const activity = String(activityVal).trim();
+      if (!groups.has(activity)) groups.set(activity, { REC: null, DEL: null });
+      const pair = groups.get(activity);
+      if (rdVal === "REC") pair.REC = row;
+      if (rdVal === "DEL") pair.DEL = row;
+    }
+
+    // Build output per activity
+    const out = [];
+    for (const [activity, pair] of groups) {
+      const activityNumber = isNaN(Number(activity)) ? activity : Number(activity);
+      const begVolumes = [];
+
+      for (const { idx, dateObj } of dateCols) {
+        const recVolume = pair.REC ? pair.REC[idx] : null;
+        const delVolume = pair.DEL ? pair.DEL[idx] : null;
+
+        // keep entry if at least one value exists (0 is valid)
+        const hasAny = (recVolume !== null && recVolume !== undefined) ||
+                       (delVolume !== null && delVolume !== undefined);
+        if (hasAny) {
+          begVolumes.push({
+            begDateTime: dateObj,          // <-- true Date object
+            recVolume: recVolume ?? null,
+            delVolume: delVolume ?? null,
+          });
+        }
+      }
+
+      out.push({ activityNumber, begVolumes });
+    }
+
+    return { sheetName: sheet.name, rowCount: out.length, data: out };
+  });
+}
+
+/**
+ * POST JSON to API (webhook.site for testing)
+ * Note: Date objects in payload will serialize to ISO strings automatically.
+ */
+async function postJson(url, body) {
+  console.log("POSTing to:", url);
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body), // Date objects serialize to ISO here
+  });
+
+  const text = await res.text().catch(() => "");
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+  return { status: res.status, text };
+}
