@@ -52,6 +52,12 @@ function isExcelSerialNumber(n) {
   return typeof n === "number" && isFinite(n) && n > 0;
 }
 
+function numOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 function excelSerialToDate(n) {
   // Excel 1900 date system (Windows) → create a UTC midnight Date
   const epoch = new Date(Date.UTC(1899, 11, 30)); // handles Excel's 1900 leap bug convention
@@ -142,10 +148,10 @@ async function readActiveSheetAsJson() {
       if (rdVal !== "REC" && rdVal !== "DEL") continue;
 
       const activity = String(activityVal).trim();
-      if (!groups.has(activity)) groups.set(activity, { REC: null, DEL: null });
+      if (!groups.has(activity)) groups.set(activity, { REC: [], DEL: [] });
       const pair = groups.get(activity);
-      if (rdVal === "REC") pair.REC = row;
-      if (rdVal === "DEL") pair.DEL = row;
+      if (rdVal === "REC") pair.REC.push(row);
+      if (rdVal === "DEL") pair.DEL.push(row);
     }
 
     // Build output per activity
@@ -155,17 +161,26 @@ async function readActiveSheetAsJson() {
       const begVolumes = [];
 
       for (const { idx, dateObj } of dateCols) {
-        const recVolume = pair.REC ? pair.REC[idx] : null;
-        const delVolume = pair.DEL ? pair.DEL[idx] : null;
+        // Sum all REC values at this date column
+        let recSum = 0, haveRec = false;
+        for (const r of pair.REC) {
+          const n = numOrNull(r[idx]);
+          if (n !== null) { recSum += n; haveRec = true; }
+        }
 
-        // keep entry if at least one value exists (0 is valid)
-        const hasAny = (recVolume !== null && recVolume !== undefined) ||
-                       (delVolume !== null && delVolume !== undefined);
-        if (hasAny) {
+        // Sum all DEL values at this date column
+        let delSum = 0, haveDel = false;
+        for (const r of pair.DEL) {
+          const n = numOrNull(r[idx]);
+          if (n !== null) { delSum += n; haveDel = true; }
+        }
+
+        // include this date if at least one side had a value
+        if (haveRec || haveDel) {
           begVolumes.push({
-            begDateTime: dateObj,          // <-- true Date object
-            recVolume: recVolume ?? null,
-            delVolume: delVolume ?? null,
+            begDateTime: dateObj,                 // Date object (will serialize to ISO)
+            recVolume: haveRec ? recSum : null,   // 0 stays 0 if it’s the sum
+            delVolume: haveDel ? delSum : null,
           });
         }
       }
