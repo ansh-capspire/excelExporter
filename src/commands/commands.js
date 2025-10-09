@@ -34,19 +34,85 @@ async function exportToJsonCommand(event) {
       firstActivity: payload.data?.[0],
     });
 
-    const { status, text } = await postJson(API_URL, payload);
-    console.log("API status:", status);
-    console.log("API response body:", text);
+    const { status, ok, body } = await postJson(API_URL, payload);
+    console.log("API status:", status, "API body:", body);
+
+    // Build a friendly message from the API summary if present
+    const attempts =
+      (body && (body.Attempts ?? body.attempts)) ?? null;
+    if (ok) {
+      if (attempts === 0) {
+        // No SOAP calls were needed (nothing changed / nothing to send)
+        await showDialog({
+          ok: true,
+          title: "NG Actuals",
+          message: "Nothing to sync. Your sheet is already up to date."
+        });
+      } else {
+        // Normal success
+        await showDialog({
+          ok: true,
+          title: "NG Actuals",
+          message: "All NG volumes synced with Allegro."
+        });
+      }
+    } else {
+      // Failure: show concise list of problem activities if present
+      const failedActs = (body?.FailedActivities || body?.failedActivities || []);
+      const list = failedActs.length ? `\nFailed activities: ${failedActs.join(", ")}` : "";
+      await showDialog({
+        ok: false,
+        title: "Sync failed!",
+        message: `One or more activities failed to sync.${list}`
+      });
+    }
 
     console.log(`Exported ${payload.rowCount} activities from "${payload.sheetName}"`);
   } catch (err) {
     console.error("Export failed:", err);
+    await showDialog({ ok: false, title: "Sync failed", message: String(err?.message || err) });
   } finally {
     try { event && typeof event.completed === "function" && event.completed(); } catch (_) {}
   }
 }
 
 /* ---------------------------- Helpers ---------------------------- */
+
+/**
+ * Show a lightweight toast using Office Dialog API.
+ * Expects a small notify.html hosted with the add-in that reads ?ok=&title=&msg= and then calls:
+ *   Office.initialize = () => Office.context.ui.messageParent("close")
+ * after ~2-3s.
+ */
+async function showDialog({ ok = true, title = "", message = "" } = {}) {
+  const q = new URLSearchParams({ ok: ok ? "1" : "0", title, msg: message }).toString();
+  const url = urlOnSameOrigin(`/notify.html?${q}`);
+
+  return new Promise((resolve) => {
+    Office.context.ui.displayDialogAsync(
+      url,
+      // key fix: displayInIframe:false opens a separate window (more reliable)
+      {  height: 0,            // percent of window; tweak to taste
+        width: 30,             // keeps the dialog compact
+        displayInIframe: false
+      },
+      (ar) => {
+        if (ar.status !== Office.AsyncResultStatus.Succeeded) return resolve();
+        const dlg = ar.value;
+        const close = () => { try { dlg.close(); } catch {} resolve(); };
+        dlg.addEventHandler(Office.EventType.DialogMessageReceived, close);
+        setTimeout(close, 3500);
+      }
+    );
+  });
+}
+
+
+/** Build a URL at the same origin as commands.html (avoids hardcoding localhost/ports). */
+function urlOnSameOrigin(pathAndQuery) {
+  const base = (typeof location !== "undefined" && location.origin) ? location.origin : "https://localhost:3000";
+  return `${base}${pathAndQuery.startsWith("/") ? "" : "/"}${pathAndQuery}`;
+}
 
 function isExcelSerialNumber(n) {
   return typeof n === "number" && isFinite(n) && n > 0;
@@ -197,15 +263,30 @@ async function readActiveSheetAsJson() {
  * Note: Date objects in payload will serialize to ISO strings automatically.
  */
 async function postJson(url, body) {
-  console.log("POSTing to:", url);
-
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body), // Date objects serialize to ISO here
+    body: JSON.stringify(body),
   });
 
-  const text = await res.text().catch(() => "");
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
-  return { status: res.status, text };
+  // Try to parse JSON; fall back to text if not JSON.
+  let parsed = null;
+  let rawText = "";
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("application/json")) {
+    try { parsed = await res.json(); } catch (_) { /* ignore */ }
+  }
+  if (!parsed) {
+    rawText = await res.text().catch(() => "");
+  }
+
+  // Consider API-level failures too
+  const failures =
+    (parsed && (parsed.Failures ?? parsed.failures)) ?? 0;
+  const failedActsLen =
+    (parsed && ((parsed.FailedActivities ?? parsed.failedActivities) || [])).length;
+
+  const ok = res.ok && failures === 0 && failedActsLen === 0;
+
+  return { status: res.status, ok, body: parsed ?? rawText };
 }

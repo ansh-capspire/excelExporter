@@ -73,6 +73,7 @@ module.exports = async (env, options) => {
               }
             },
           },
+          { from: "src/notify.html", to: "notify.html" },
         ],
       }),
       new HtmlWebpackPlugin({
